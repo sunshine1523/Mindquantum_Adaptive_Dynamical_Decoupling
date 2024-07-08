@@ -1,7 +1,7 @@
 # Mindquantum_Adaptive_Dynamical_Decoupling
 
 #### 介绍
-mindquantum reproduction of the paper "ADAPRT, Reducing Error in Qubits by Adaptive Dynamic Decoupling"
+Mindquantum recurrence of the paper "ADAPRT, Reducing Error in Qubits by Adaptive Dynamic Decoupling"
 
 ### 日期 6.26-7.7
 
