@@ -14,7 +14,7 @@ Mindquantum recurrence of the paper "ADAPRT, Reducing Error in Qubits by Adaptiv
 #### 存在疑问
 暂无，等后续应用mindquantum API的时候再进行更新
 
-### 日期 7.8-7.18
+### 日期 7.8-7.15
 
 #### 本周工作
 补充支持函数细节，已完成初步的DD过程，在QFT-6的测试线路的空闲时间插入XYXY门，并生成64种不同的插入组合。
@@ -26,7 +26,7 @@ Mindquantum recurrence of the paper "ADAPRT, Reducing Error in Qubits by Adaptiv
 1. 对于mindquantum选取那几个原生门比较合适呢，目前设置的为X/CX,U3,Barrier,RZ,SX和measure。
 2. compile_circuit函数我选用的规则是BasicDecompose()和swap_decompose()，是否还有其他的推荐。
 
-### 日期 7.19-7.29
+### 日期 7.16-7.30
 
 #### 本周工作
 根据测试发现的问题对代码细节进行了修改，优化了结果数据和线路图，增加了去极化噪声ChannelAdder来替代串扰错误，并补充了诱饵线路生成的功能。
