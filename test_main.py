@@ -1,7 +1,7 @@
 from mindquantum import Simulator
 from mindquantum.algorithm.compiler import DAGCircuit, compile_circuit, BasicDecompose, decompose, GateReplacer
 from mindquantum.core.circuit import Circuit
-from mindquantum.core.gates import X, RX, U3, SWAP, Measure, CNOT, I, RZ, SX, BarrierGate
+from mindquantum.core.gates import X, RX, U3, SWAP, Measure, CNOT, I, RZ, SX, BarrierGate, DepolarizingChannel
 from mindquantum.simulator import fidelity
 # from mindquantum import *
 import itertools
@@ -61,8 +61,11 @@ def execute_on_ideal_machine_mindquantum(circuits, shots):
     counts = []
     for circ in circuits:
         sim = Simulator('mqvector', circ.n_qubits)
-        sim.apply_circuit(circ)
-        counts.append(sim.get_qs())
+        counts_ = sim.sampling(circ, shots=shots)
+        counts.append(counts_)
+        # sim.apply_circuit(circ)
+        # counts.append(sim.get_qs())
+
     return counts
 
 
@@ -136,13 +139,19 @@ def populate_InstructionTable(qubit_set, dag, empty_IDT):
                 index_list[q1] = index_list[q1] + 1
 
         elif node.gate.name == 'U3':
-            q1 = extract_qubit_index_mindquantum(node.local[0])
-            q2 = extract_qubit_index_mindquantum(node.local[1])
-            cur_index = max(index_list[q1], index_list[q2])
-            IDT_Frame[q1][cur_index] = f"{node.gate.name} ({node.gate.theta.const})({node.gate.phi.const})({node.gate.lamda.const})"
-            IDT_Frame[q2][cur_index] = f"{node.gate.name} ({node.gate.theta.const})({node.gate.phi.const})({node.gate.lamda.const})"
-            index_list[q1] = cur_index + 1
-            index_list[q2] = cur_index + 1
+            if len(node.local) > 1:
+                q1 = extract_qubit_index_mindquantum(node.local[0])
+                q2 = extract_qubit_index_mindquantum(node.local[1])
+                cur_index = max(index_list[q1], index_list[q2])
+                # Change 'X' to 'CX' if there is a control qubit
+                IDT_Frame[q1][cur_index] = f"{node.gate.name} ({node.gate.theta.const})({node.gate.phi.const})({node.gate.lamda.const})({q1})({q2})"
+                IDT_Frame[q2][cur_index] = f"{node.gate.name} ({node.gate.theta.const})({node.gate.phi.const})({node.gate.lamda.const})({q1})({q2})"
+                index_list[q1] = cur_index + 1
+                index_list[q2] = cur_index + 1
+            else:
+                q1 = extract_qubit_index_mindquantum(node.local[0])
+                IDT_Frame[q1][index_list] = f"{node.gate.name} ({node.gate.theta.const})({node.gate.phi.const})({node.gate.lamda.const})"
+                index_list[q1] = index_list[q1] + 1
 
         elif node.gate.name == 'SWAP':
             q1 = extract_qubit_index_mindquantum(node.local[0])
@@ -180,7 +189,7 @@ def populate_InstructionTable(qubit_set, dag, empty_IDT):
             IDT_Frame[q1][index_list[q1]] = node.gate.name
             index_list[q1] = index_list[q1] + 1
 
-        elif node.gate.name == 'MEASURE':
+        elif node.gate.name == 'Measure':
             q1 = extract_qubit_index_mindquantum(node.local[0])
             # c1 = node.obj_qubits[1]
             IDT_Frame[q1][index_list[q1]] = node.gate.name
@@ -366,6 +375,8 @@ def analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, n
     # The qubits names
     qubits_in_table = list(analog_IDT.columns)
 
+    qubit_to_measure = []
+
     # Initialising a new quantum circuit
     circ = Circuit()
 
@@ -436,28 +447,34 @@ def analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, n
                 tm[qubit_val] = (ts_val, ts)
                 circ += BarrierGate()
             elif gate_name == 'CX' and int(params[0]) == qubit_val:
+                # circ += BarrierGate()
+                for q_noise in range(qubits_in_device):
+                    if q_noise not in cx_involved_qubits:
+                        circ += DepolarizingChannel(0.01).on(q_noise)
                 sec_qubit = int(params[1])
                 involved_qubits = [qubit_val, sec_qubit]
 
                 # Insert dynamic decoupling gates for qubits not involved in CX gate
                 if mode in dd_modes:
                     for q in qubits_to_consider:
-                        if q not in involved_qubits:
+                        if q not in cx_involved_qubits:
                             if min_idle_time > 0:
                                 circ = check_and_apply(circ, q, min_idle_time, gate_lengths, tm, mode)
 
                 # Correctly update the tab and tm for qubits involved in CX gate
                 tm[qubit_val] = (ts_val, ts)
                 circ += X.on(qubit_val, sec_qubit)
+                circ += BarrierGate()
                 tab_gate = max(diff - gate_lengths['CX'][0], 0)
                 tab[qubit_val] += tab_gate
                 tab[sec_qubit] += tab_gate
-            elif gate_name == 'U3':
-                theta, phi, lamda = params
-                circ.u3(theta, phi, lamda, qubit_val)
-                tab_gate = max(diff - gate_lengths['U3'][0], 0)
-                tab[qubit_val] += tab_gate
-                tm[qubit_val] = (ts_val, ts)
+            elif gate_name == 'U3' and int(params[3]) == qubit_val:
+                if len(params) == 5:
+                    theta, phi, lamda, obj_qubit, col_qubit = params
+                    circ.u3(theta, phi, lamda, qubit_val, int(col_qubit))
+                    tab_gate = max(diff - gate_lengths['U3'][0], 0)
+                    tab[qubit_val] += tab_gate
+                    tm[qubit_val] = (ts_val, ts)
             elif gate_name == 'X':
                 tab_gate = max(diff - gate_lengths['X'][0], 0)
                 tab[qubit_val] += tab_gate
@@ -480,15 +497,23 @@ def analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, n
                 tm[qubit_val] = (ts_val, ts)
                 if mode == 'normal':
                     circ += I.on(qubit_val)
-            elif gate_name == 'MEASURE':
-                if mode in dd_modes:
-                    dd_time = tab[qubit_val]
-                    for _curr_qubit in range(qubits_in_device):
-                        if qubit_val != _curr_qubit:
-                            circ = check_and_apply(circ, _curr_qubit, dd_time, gate_lengths, tm, mode)
-                    tm[qubit_val] = (ts_val, ts)
-                clbit = int(params[0])
-                circ += Measure().on(qubit_val, clbit)
+            elif gate_name == 'Measure':
+                qubit_to_measure.append(qubit_val)
+                # if mode in dd_modes:
+                #     dd_time = tab[qubit_val]
+                #     for _curr_qubit in range(qubits_in_device):
+                #         if qubit_val != _curr_qubit:
+                #             circ = check_and_apply(circ, _curr_qubit, dd_time, gate_lengths, tm, mode)
+                #     tm[qubit_val] = (ts_val, ts)
+                # clbit = int(params[0])
+    for qubit in qubit_to_measure:
+        circ += Measure().on(qubit)
+    # circ += DepolarizingChannel(0.1).on(0)
+    # circ += DepolarizingChannel(0.1).on(1)
+    # circ += DepolarizingChannel(0.1).on(2)
+    # circ += DepolarizingChannel(0.1).on(3)
+    # circ += DepolarizingChannel(0.1).on(4)
+    # circ += DepolarizingChannel(0.1).on(5)
 
     return circ
 
@@ -517,7 +542,8 @@ def check_and_apply(circ, qubit, dd_time, gate_lengths, tm, mode):
                 circ += SX.on(qubit)
                 circ += SX.on(qubit)
                 circ += RZ(np.pi).on(qubit)
-                # circ += BarrierGate.on(qubit, None)
+                # circ += BarrierGate().on(qubit)
+                # circ += BarrierGate().on(obj_qubits=qubit, ctrl_qubits=None)
     return circ
 
 
@@ -594,7 +620,26 @@ def total_variation_distance(P, Q):
     Returns:
         float: Total Variation Distance.
     """
-    return 0.5 * np.sum(np.abs(P - Q))
+    # Get all possible quantum states
+    all_keys = set(P.keys()).union(set(Q.keys()))
+
+    # Normalized probability distribution
+    norm_dist1 = normalize_distribution(P)
+    norm_dist2 = normalize_distribution(Q)
+
+    # Calculate the tvd
+    tvd = 0
+    for key in all_keys:
+        p1 = norm_dist1.get(key, 0)
+        p2 = norm_dist2.get(key, 0)
+        tvd += abs(p1 - p2)
+
+    return tvd / 2
+
+
+def normalize_distribution(distribution):
+    total_count = sum(distribution.values())
+    return {key: value / total_count for key, value in distribution.items()}
 
 
 def run_all_experiments(program):
@@ -629,6 +674,7 @@ def run_all_experiments(program):
     # Compile
     qc_out = recursive_compile_noise_adaptive([qc])
     qc_out = qc_out[0]
+    qc_out.svg().to_file('circuit_original.svg')
     # print(qc_out)
     # Circuit depth
     circuit_depth = DAGCircuit(qc_out).depth()
@@ -680,7 +726,7 @@ def run_all_experiments(program):
     #  test
     test_dd_circ = analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits=0,
                                                   qubits_to_consider=range(qubits_in_device), mode='xyxy')
-    print(test_dd_circ)
+    # print(test_dd_circ)
     test_dd_circ.summary()
     test_dd_circ.svg().to_file('circuit_dd.svg')
     test_dd_counts = execute_on_ideal_machine_mindquantum([test_dd_circ], total_shots)
@@ -741,13 +787,13 @@ def run_all_experiments(program):
 
     print('Real Machine Simulation Step')
     counts_vector = execute_on_ideal_machine_mindquantum(
-        all_circuits, shots=shots)
+        all_circuits, shots=int(shots * repeats))
 
     counts_vector_txt = pd.DataFrame(counts_vector)
     counts_vector_txt.to_csv('counts_vector.txt', index=False)
 
     for el_count in counts_vector:
-        fide = 1 - total_variation_distance(baseline_counts, el_count)
+        fide = 1 - total_variation_distance(original_counts[0].data, el_count.data)
         all_el_fidelity.append(fide)
     all_el_fidelity_txt = pd.DataFrame(all_el_fidelity)
     all_el_fidelity_txt.to_csv('all_el_fidelity.txt', index=False)
