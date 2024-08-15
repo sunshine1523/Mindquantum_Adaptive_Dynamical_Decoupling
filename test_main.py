@@ -1,13 +1,15 @@
 from mindquantum import Simulator
 from mindquantum.algorithm.compiler import DAGCircuit, compile_circuit, BasicDecompose, decompose, GateReplacer
 from mindquantum.core.circuit import Circuit
-from mindquantum.core.gates import X, RX, U3, SWAP, Measure, CNOT, I, RZ, SX, BarrierGate, DepolarizingChannel
+from mindquantum.core.gates import X, RX, Z, Y, S, U3, SWAP, Measure, CNOT, I, RZ, SX, BarrierGate, DepolarizingChannel
+from mindquantum.device import Quafu
 from mindquantum.simulator import fidelity
 # from mindquantum import *
 import itertools
 import copy
 import pandas as pd
 import numpy as np
+import os
 import glob
 pd.options.mode.chained_assignment = None  # default='warn'
 
@@ -257,7 +259,7 @@ def get_all_instruction_lengths(device_properties=None):
             {'name': 'CX', 'duration': 400},
             {'name': 'X', 'duration': 30},
             {'name': 'SX', 'duration': 30},
-            {'name': 'ID', 'duration': 50},
+            {'name': 'I', 'duration': 50},
             {'name': 'RZ', 'duration': 30},
             {'name': 'U3', 'duration': 40},
             {'name': 'SWAP', 'duration': 1500},
@@ -267,7 +269,7 @@ def get_all_instruction_lengths(device_properties=None):
     cx_lengths = get_gate_length(device_properties, 'CX')
     x_lengths = get_gate_length(device_properties, 'X')
     sx_lengths = get_gate_length(device_properties, 'SX')
-    id_lengths = get_gate_length(device_properties, 'ID')
+    id_lengths = get_gate_length(device_properties, 'I')
     rz_lengths = get_gate_length(device_properties, 'RZ')
     u3_lengths = get_gate_length(device_properties, 'U3')
     swap_lengths = get_gate_length(device_properties, 'SWAP')
@@ -353,7 +355,7 @@ def analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, n
 
     # Getting the various gate lengths:
     cx_lengths = gate_lengths['CX']
-    id_lengths = gate_lengths['ID']
+    id_lengths = gate_lengths['I']
     sx_lengths = gate_lengths['SX']
     rz_lengths = gate_lengths['RZ']
     x_lengths = gate_lengths['X']
@@ -491,7 +493,7 @@ def analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, n
                 tab[qubit_val] += tab_gate
                 tm[qubit_val] = (ts_val, ts)
                 circ += SX.on(qubit_val)
-            elif gate_name == 'ID':
+            elif gate_name == 'I':
                 tab_gate = max(diff, 0)
                 tab[qubit_val] += tab_gate
                 tm[qubit_val] = (ts_val, ts)
@@ -523,7 +525,7 @@ def check_and_apply(circ, qubit, dd_time, gate_lengths, tm, mode):
     x_length = gate_lengths['X'][0]
     sx_length = gate_lengths['SX'][0]
     rz_length = gate_lengths['RZ'][0]
-    id_length = gate_lengths['ID'][0]
+    id_length = gate_lengths['I'][0]
 
 
     if mode == 'xyxy':
@@ -558,12 +560,270 @@ def extract_gate_params(gate_info):
     return gate_name, params
 
 
-def analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits, mode='normal'):
+# returns the operator norm of the difference of two unitary matrices U and V
+def operator_norm(U, V):
+    """
+    Input: Unitary matrices U, V
+    Output: The operator norm of M which is M = U-V. (which is the square root of the largest eigenvalue of MtM)
+    """
+    M = U - V
+    MdM = np.matmul(M.conj().T, M)
+    e_vals, e_vecs = np.linalg.eig(MdM)
+    max_e_val = max(list(e_vals))
+
+    return np.sqrt(max_e_val)
+
+
+def get_closest_clifford_gate(gate, params=None):
+    """
+    Get the closest Clifford gate for a given non-Clifford gate using operator norm.
+
+    Args:
+        gate (str): The name of the non-Clifford gate.
+        params (tuple): Parameters of the gate if any.
+
+    Returns:
+        function: The closest Clifford gate function.
+    """
+    # Define Clifford gates
+    circ = Circuit()
+    x_matrix = X.on(0).matrix()
+    Y_matrix = Y.on(0).matrix()
+    Z_matrix = Z.on(0).matrix()
+    S_matrix = S.on(0).matrix()
+
+    if gate=='U3':
+        theta, phi, lamda, obj_qubit, col_qubit = params
+        gate_matrix = U3(theta, phi, lamda).matrix()
+
+
+    # all single qubit clifford gates
+    clifford_gates = [x_matrix, Z_matrix, S_matrix, Y_matrix]
+    operator_norms = []
+
+    for c_gate in clifford_gates:
+        operator_norms.append(operator_norm(gate_matrix, c_gate).real)
+
+    operator_norms = np.array(operator_norms)
+
+    # the minimum index
+    min_idx = np.where(operator_norms == np.amin(operator_norms))
+
+
+    return min_idx
+
+
+def analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits, qubits_to_consider=None, mode='normal'):
     """
     Function to convert analog_IDT to MindQuantum Skeleton Circuit
+    Generate a seed Clifford dummy circuit (SDC) based on the given analog instruction dependency table (IDT).
+
+        Args:
+        analog_IDT (DataFrame): Analog Instruction Table with time values.
+        gate_lengths (dict): Dictionary containing gate lengths for each type of gate.
+        qubits_in_device (int): Total number of qubits in the device.
+        num_clbits (int): Total number of classical bits in the device.
+        qubits_to_consider (list): List of qubits to consider for DD application.
+        mode (str): Mode parameter to determine if dynamic decoupling (XYXY) should be applied ('normal' or 'dynamic_decoupling').
+
+    Returns:
+        Circuit: The generated seed Clifford dummy MindQuantum circuit (SDC).
     """
+    dd_modes = ['xyxy']
+
+    # Getting the various gate lengths:
+    cx_lengths = gate_lengths['CX']
+    id_lengths = gate_lengths['I']
+    sx_lengths = gate_lengths['SX']
+    rz_lengths = gate_lengths['RZ']
+    x_lengths = gate_lengths['X']
+    u3_lengths = gate_lengths['U3']
+    swap_lengths = gate_lengths['SWAP']
+
+
+    barrier_length = 0
+    meas_length = 0
+
+    # IDT shape
+    analog_IDT_shape = analog_IDT.shape
+    # Number of rows in the analog IDT
+    n_rows = analog_IDT_shape[0]
+    # Number of qubits in the analog IDT
+    n_qubits = analog_IDT_shape[1]
+    # The analog time values
+    analog_time = list(analog_IDT.index)
+    # The qubits names
+    qubits_in_table = list(analog_IDT.columns)
+
+    qubit_to_measure = []
+
+    # Initialising a new quantum circuit
     circ = Circuit()
-    # Convert analog_IDT to MindQuantum Skeleton Circuit
+
+    # Time stamps for all qubits containing the previously engaged time step
+    tm = qubits_in_device * [(0, 0)]
+    # Time tab for each qubit
+    tab = qubits_in_device * [0]
+    # Converting the analog_IDT to an array
+    idt_array = analog_IDT.values
+
+    # Adding the operations to the quantum circuit
+    for ts in range(n_rows):
+
+        ts_val = analog_time[ts]
+        if ts == 0:
+            diff = ts_val
+        else:
+            diff = ts_val - analog_time[ts - 1]
+
+        # Collect all qubits that are currently active and find the maximum gate length
+        active_qubits = []
+        max_gate_length = 0
+        cx_involved_qubits = []
+        for idx in range(n_qubits):
+            qubit_val = int(qubits_in_table[idx])
+            gate_info = idt_array[ts][idx]
+
+            if gate_info is None or gate_info == '':
+                tab[qubit_val] += diff
+            else:
+                active_qubits.append(qubit_val)
+                gate_name, params = extract_gate_params(gate_info)
+                if gate_name != 'CX':
+                    gate_length = gate_lengths[gate_name][0] if gate_name in gate_lengths else 0
+                    max_gate_length = max(max_gate_length, gate_length)
+                if gate_name == 'CX':
+                    cx_involved_qubits.extend(params)
+                    cx_involved_qubits = list(set(cx_involved_qubits))
+
+        # Calculate the minimum idle time for qubits not involved in CX gates
+        min_idle_time = float('inf')
+        # min_idle_time = 40
+        for idx in range(n_qubits):
+            qubit_val = int(qubits_in_table[idx])
+            if qubit_val not in cx_involved_qubits:
+                idle_time = diff - max_gate_length
+                min_idle_time = min(min_idle_time, idle_time)
+
+        # Process the gates and update the time stamps
+        for idx in range(n_qubits):
+            qubit_val = int(qubits_in_table[idx])
+            gate_info = idt_array[ts][idx]
+
+            if gate_info is None or gate_info == '':
+                # tab[qubit_val] += diff
+                continue
+
+            # gate_name, gate_time = gate_info.split(' @ ')
+            gate_name, params = extract_gate_params(gate_info)
+
+            if gate_name == 'BARRIER':
+                if mode in dd_modes:
+                    dd_time = tab[qubit_val]
+                    for _curr_qubit in range(qubits_in_device):
+                        if qubit_val != _curr_qubit:
+                            circ = check_and_apply(circ, _curr_qubit, dd_time, gate_lengths, tm, mode)
+                    tab[qubit_val] = 0
+                tm[qubit_val] = (ts_val, ts)
+                circ += BarrierGate()
+            elif gate_name == 'CX' and int(params[0]) == qubit_val:
+                # circ += BarrierGate()
+                for q_noise in range(qubits_in_device):
+                    if q_noise not in cx_involved_qubits:
+                        circ += DepolarizingChannel(0.01).on(q_noise)
+                sec_qubit = int(params[1])
+                involved_qubits = [qubit_val, sec_qubit]
+
+                # Insert dynamic decoupling gates for qubits not involved in CX gate
+                if mode in dd_modes:
+                    for q in qubits_to_consider:
+                        if q not in cx_involved_qubits:
+                            if min_idle_time > 0:
+                                circ = check_and_apply(circ, q, min_idle_time, gate_lengths, tm, mode)
+
+                # Correctly update the tab and tm for qubits involved in CX gate
+                tm[qubit_val] = (ts_val, ts)
+                circ += X.on(qubit_val, sec_qubit)
+                circ += BarrierGate()
+                tab_gate = max(diff - gate_lengths['CX'][0], 0)
+                tab[qubit_val] += tab_gate
+                tab[sec_qubit] += tab_gate
+            elif gate_name == 'U3' and int(params[3]) == qubit_val:
+                if len(params) == 5 and ts >= 5:
+                    theta, phi, lamda, obj_qubit, col_qubit = params
+                    idx = get_closest_clifford_gate(gate_name, params)
+                    if idx == 0:
+                        circ += X.on(qubit_val, int(col_qubit))  # X gate
+                        tab_gate = max(diff - gate_lengths['X'][0], 0)
+                        tab[qubit_val] += tab_gate
+                        tm[qubit_val] = (ts_val, ts)
+
+                    elif idx == 1:
+                        circ += Y.on(qubit_val, int(col_qubit)) # Y gate
+                        tab_gate = max(diff - gate_lengths['RZ'][0], 0)
+                        tab[qubit_val] += tab_gate
+                        tm[qubit_val] = (ts_val, ts)
+                    elif idx == 2:
+                        circ += Z.on(qubit_val, int(col_qubit))  # Z gate
+                        tab_gate = max(diff - gate_lengths['RZ'][0], 0)
+                        tab[qubit_val] += tab_gate
+                        tm[qubit_val] = (ts_val, ts)
+                    else:
+                        circ += S.on(qubit_val, int(col_qubit))  # S gate
+                        tab_gate = max(diff - gate_lengths['RZ'][0], 0)
+                        tab[qubit_val] += tab_gate
+                        tm[qubit_val] = (ts_val, ts)
+
+                    tab_gate = max(diff - gate_lengths['U3'][0], 0)
+                    tab[qubit_val] += tab_gate
+                    tm[qubit_val] = (ts_val, ts)
+                elif len(params) == 5 and ts < 5:
+                    theta, phi, lamda, obj_qubit, col_qubit = params
+                    circ.u3(theta, phi, lamda, qubit_val, int(col_qubit))
+                    tab_gate = max(diff - gate_lengths['U3'][0], 0)
+                    tab[qubit_val] += tab_gate
+                    tm[qubit_val] = (ts_val, ts)
+
+            elif gate_name == 'X':
+                tab_gate = max(diff - gate_lengths['X'][0], 0)
+                tab[qubit_val] += tab_gate
+                tm[qubit_val] = (ts_val, ts)
+                circ += X.on(qubit_val)
+            elif gate_name == 'RZ':
+                theta_ = params[0]
+                circ += RZ(theta_).on(qubit_val)
+                tab_gate = max(diff - gate_lengths['RZ'][0], 0)
+                tab[qubit_val] += tab_gate
+                tm[qubit_val] = (ts_val, ts)
+            elif gate_name == 'SX':
+                tab_gate = max(diff - gate_lengths['SX'][0], 0)
+                tab[qubit_val] += tab_gate
+                tm[qubit_val] = (ts_val, ts)
+                circ += SX.on(qubit_val)
+            elif gate_name == 'I':
+                tab_gate = max(diff, 0)
+                tab[qubit_val] += tab_gate
+                tm[qubit_val] = (ts_val, ts)
+                if mode == 'normal':
+                    circ += I.on(qubit_val)
+            elif gate_name == 'Measure':
+                qubit_to_measure.append(qubit_val)
+                # if mode in dd_modes:
+                #     dd_time = tab[qubit_val]
+                #     for _curr_qubit in range(qubits_in_device):
+                #         if qubit_val != _curr_qubit:
+                #             circ = check_and_apply(circ, _curr_qubit, dd_time, gate_lengths, tm, mode)
+                #     tm[qubit_val] = (ts_val, ts)
+                # clbit = int(params[0])
+    for qubit in qubit_to_measure:
+        circ += Measure().on(qubit)
+    # circ += DepolarizingChannel(0.1).on(0)
+    # circ += DepolarizingChannel(0.1).on(1)
+    # circ += DepolarizingChannel(0.1).on(2)
+    # circ += DepolarizingChannel(0.1).on(3)
+    # circ += DepolarizingChannel(0.1).on(4)
+    # circ += DepolarizingChannel(0.1).on(5)
+
 
     return circ
 
@@ -642,7 +902,24 @@ def normalize_distribution(distribution):
     return {key: value / total_count for key, value in distribution.items()}
 
 
-def run_all_experiments(program):
+def fig_4_rotation_circuit(theta, qubit):
+    circ = Circuit()
+    circ += RZ(theta)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += I.on(qubit)
+    circ += RZ(-theta)
+    return circ
+
+
+def run_all_experiments(program, new_program_path):
     # Gather program name for metadata
     program_str = program[program.find('evaluation') + 11: program.find('.qasm')]
     print('Program ', program_str)
@@ -665,8 +942,15 @@ def run_all_experiments(program):
     all_gate_counts = []
     all_el_fidelity = []
 
+    all_skeleton_circuits = []
+    all_skeleton_gate_counts = []
+    all_skeleton_el_fidelity = []
+
     # Read the qasm and generate the quantum circuit
     qc = read_qasm(program)
+
+    # fig4
+    # qc = fig_4_rotation_circuit(0, 0)
 
     # Execute on ideal simulator
     original_counts = execute_on_ideal_machine_mindquantum([qc], int(shots * repeats))
@@ -674,7 +958,8 @@ def run_all_experiments(program):
     # Compile
     qc_out = recursive_compile_noise_adaptive([qc])
     qc_out = qc_out[0]
-    qc_out.svg().to_file('circuit_original.svg')
+    cir_name = f"{new_program_path}_original.svg"
+    qc_out.svg().to_file(cir_name)
     # print(qc_out)
     # Circuit depth
     circuit_depth = DAGCircuit(qc_out).depth()
@@ -697,21 +982,23 @@ def run_all_experiments(program):
     IDT_Frame = create_empty_InstructionTable(qubit_set=qubit_set, circuit_depth=circuit_depth + 10)
     IDT_Frame_p = populate_InstructionTable(qubit_set, dag, IDT_Frame)
     # print(IDT_Frame_p)
+
     # Apply zero filter to the created qubit evolution timestamp table
     IDT = zero_filter(IDT_Frame_p)
 
     # Determine the gate lengths and capture them in a dictionary
     # Dictionary containing the execution time of the gates
     cx_lengths, x_lengths, sx_lengths, id_lengths, rz_lengths, u3_lengths, swap_lengths = get_all_instruction_lengths()
-    gate_lengths = {'CX': cx_lengths, 'SX': sx_lengths, 'ID': id_lengths, 'RZ': rz_lengths, 'X': x_lengths,
+    gate_lengths = {'CX': cx_lengths, 'SX': sx_lengths, 'I': id_lengths, 'RZ': rz_lengths, 'X': x_lengths,
                     'U3': u3_lengths, 'SWAP': swap_lengths}
     print(gate_lengths)
-    IDT.to_csv('IDT_Frame.csv', index=False)
+    # IDT.to_csv('IDT_Frame.csv', index=False)
     # print(IDT)
 
     # Analog Instruction dependency table, convert a discrete IDT to an analog IDT
     analog_IDT = discrete_to_analog(IDT, gate_lengths)
-    analog_IDT.to_csv('analog_IDT_Frame.csv', index=False)
+    IDT_name = f"{new_program_path}_analog_IDT_Frame.csv"
+    analog_IDT.to_csv(IDT_name, index=False)
     print(analog_IDT.index)
 
     # Baseline circuit without DD
@@ -720,7 +1007,8 @@ def run_all_experiments(program):
                                                    qubits_to_consider=range(qubits_in_device), mode='normal')
     # print(baseline_circ)
     baseline_circ.summary()
-    baseline_circ.svg().to_file('circuit_baseline.svg')
+    base_cir_name = f"{new_program_path}_baseline.svg"
+    baseline_circ.svg().to_file(base_cir_name)
     baseline_counts = execute_on_ideal_machine_mindquantum([baseline_circ], total_shots)
 
     #  test
@@ -728,7 +1016,8 @@ def run_all_experiments(program):
                                                   qubits_to_consider=range(qubits_in_device), mode='xyxy')
     # print(test_dd_circ)
     test_dd_circ.summary()
-    test_dd_circ.svg().to_file('circuit_dd.svg')
+    dd_cir_name = f"{new_program_path}_baseline_dd.svg"
+    test_dd_circ.svg().to_file(dd_cir_name)
     test_dd_counts = execute_on_ideal_machine_mindquantum([test_dd_circ], total_shots)
 
     all_circuits.append(baseline_circ)
@@ -739,12 +1028,14 @@ def run_all_experiments(program):
     # all_gate_counts.append(test_dd_ops)
 
     # Skeleton circuit without DD
-    # skeleton_circ = analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits,
-    #                                                         mode='normal')
-    # skeleton_circ_counts = execute_on_ideal_machine_mindquantum([skeleton_circ], total_shots)
-    # all_circuits.append(skeleton_circ)
-    # skeleton_ops = gather_all_gate_counts(skeleton_circ)
-    # all_gate_counts.append(skeleton_ops)
+    skeleton_circ = analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits=0,
+                                                            qubits_to_consider=range(qubits_in_device), mode='normal')
+    skeleton_cir_name = f"{new_program_path}_skeleton.svg"
+    skeleton_circ.svg().to_file(skeleton_cir_name)
+    skeleton_circ_counts = execute_on_ideal_machine_mindquantum([skeleton_circ], total_shots)
+    all_skeleton_circuits.append(skeleton_circ)
+    skeleton_ops = gather_all_gate_counts(skeleton_circ)
+    all_skeleton_gate_counts.append(skeleton_ops)
 
     # Find all possible DD combinations
     # all combinations is a list of all possible combinations of qubits that need to be considered for DD application
@@ -764,7 +1055,7 @@ def run_all_experiments(program):
     # Removing the first combination (DD on none) since it has already been added
     all_combinations = all_combinations[1:]
 
-    print('Generating all DD sequences')
+    print('Generating all DD sequences for baseline circuit')
     for el in all_combinations:
         # Creating the circuit for particular DD combination -- XYXY
         analog_IDT = discrete_to_analog(IDT, gate_lengths)
@@ -774,29 +1065,62 @@ def run_all_experiments(program):
         op_dicts = gather_all_gate_counts(circ)
         all_gate_counts.append(op_dicts)
 
-        # Skeleton circuit for same DD combination - XYXY
+        # # Skeleton circuit for same DD combination - XYXY
         # circ = analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits,
-        #                                                mode='xyxy')
+        #                                                qubits_to_consider=list(el), mode='xyxy')
         # all_circuits.append(circ)
         # op_dicts = gather_all_gate_counts(circ)
         # all_gate_counts.append(op_dicts)
 
-    all_gate_counts_txt = pd.DataFrame(all_gate_counts)
-    all_gate_counts_txt.to_csv('all_gate_counts.txt', index=False)
+        all_gate_counts_txt = pd.DataFrame(all_gate_counts)
+        all_gate_counts_txt.to_csv(f"{new_program_path}_all_baseline_gate_counts.txt", index=False)
+
+    print('Generating all DD sequences for skeleton circuit')
+    for el in all_combinations:
+        # Creating the circuit for particular DD combination -- XYXY
+        analog_IDT = discrete_to_analog(IDT, gate_lengths)
+        # circ = analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits,
+        #                                       qubits_to_consider=list(el), mode='xyxy')
+        # all_circuits.append(circ)
+        # op_dicts = gather_all_gate_counts(circ)
+        # all_gate_counts.append(op_dicts)
+
+        # Skeleton circuit for same DD combination - XYXY
+        circ = analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits,
+                                                       qubits_to_consider=list(el), mode='xyxy')
+        all_skeleton_circuits.append(circ)
+        op_dicts = gather_all_gate_counts(circ)
+        all_skeleton_gate_counts.append(op_dicts)
+
+        all_skeleton_gate_counts_txt = pd.DataFrame(all_skeleton_gate_counts)
+        all_skeleton_gate_counts_txt.to_csv(f"{new_program_path}_all_skeleton_gate_counts.txt", index=False)
 
 
-    print('Real Machine Simulation Step')
+    print('Real Machine Simulation Step for baseline circ')
     counts_vector = execute_on_ideal_machine_mindquantum(
         all_circuits, shots=int(shots * repeats))
 
     counts_vector_txt = pd.DataFrame(counts_vector)
-    counts_vector_txt.to_csv('counts_vector.txt', index=False)
+    counts_vector_txt.to_csv(f"{new_program_path}_counts_vector.txt", index=False)
 
     for el_count in counts_vector:
         fide = 1 - total_variation_distance(original_counts[0].data, el_count.data)
         all_el_fidelity.append(fide)
     all_el_fidelity_txt = pd.DataFrame(all_el_fidelity)
-    all_el_fidelity_txt.to_csv('all_el_fidelity.txt', index=False)
+    all_el_fidelity_txt.to_csv(f'{new_program_path}_all_el_fidelity.txt', index=False)
+
+    print('Real Machine Simulation Step for skeleton circ')
+    counts_vector_skeleton = execute_on_ideal_machine_mindquantum(
+        all_skeleton_circuits, shots=int(shots * repeats))
+
+    counts_vector_skeleton_txt = pd.DataFrame(counts_vector_skeleton)
+    counts_vector_skeleton_txt.to_csv(f'{new_program_path}_counts_vector_skeleton.txt', index=False)
+
+    for el_count in counts_vector_skeleton:
+        fide = 1 - total_variation_distance(original_counts[0].data, el_count.data)
+        all_skeleton_el_fidelity.append(fide)
+    all_skeleton_el_fidelity_txt = pd.DataFrame(all_skeleton_el_fidelity)
+    all_skeleton_el_fidelity_txt.to_csv(f'{new_program_path}_all_skeleton_el_fidelity.txt', index=False)
 
 
     print('Readjusting All Dictionaries')
@@ -806,33 +1130,42 @@ def run_all_experiments(program):
         'ideal_counts_baseline': original_counts[0],
         'ideal_counts_skeleton': skeleton_circ_counts[0],
         'all_dd_combinations': all_combinations,
-        'original_xyxy': {},
+        'baseline_xyxy': {},
         'skeleton_xyxy': {}
     }
 
-    data_dictionary['original_xyxy'][0] = {'Sequence_id': sequence_ids[0], 'Sequence ': sequence_strings[0],
-                                           'counts': counts_vector[0], 'gate_cost': all_gate_counts[0]}
+    data_dictionary['baseline_xyxy'][0] = {'Sequence_id': sequence_ids[0], 'Sequence ': sequence_strings[0],
+                                           'counts': counts_vector, 'gate_cost': all_gate_counts}
     data_dictionary['skeleton_xyxy'][0] = {'Sequence_id': sequence_ids[0], 'Sequence ': sequence_strings[0],
-                                           'counts': counts_vector[1], 'gate_cost': all_gate_counts[1]}
+                                           'counts': counts_vector_skeleton, 'gate_cost': all_skeleton_gate_counts}
 
-    base_index = 2
+    base_index = 0
     for dd_combination_id in range(1, len(all_combinations) + 1):
-        data_dictionary['original_xyxy'][dd_combination_id] = {'Sequence_id': sequence_ids[dd_combination_id],
+        data_dictionary['baseline_xyxy'][dd_combination_id] = {'Sequence_id': sequence_ids[dd_combination_id],
                                                                'Sequence ': sequence_strings[dd_combination_id],
-                                                               'counts': counts_vector[base_index],
-                                                               'gate_cost': all_gate_counts[base_index]}
+                                                               'counts': counts_vector[dd_combination_id],
+                                                               'gate_cost': all_gate_counts[dd_combination_id],
+                                                               'fidelity': all_el_fidelity[dd_combination_id]}
         data_dictionary['skeleton_xyxy'][dd_combination_id] = {'Sequence_id': sequence_ids[dd_combination_id],
                                                                'Sequence ': sequence_strings[dd_combination_id],
-                                                               'counts': counts_vector[base_index + 1],
-                                                               'gate_cost': all_gate_counts[base_index + 1]}
+                                                               'counts': counts_vector_skeleton[dd_combination_id],
+                                                               'gate_cost': all_skeleton_gate_counts[dd_combination_id],
+                                                               'fidelity': all_skeleton_el_fidelity[dd_combination_id]}
 
-        base_index += 2
-
-    return data_dictionary, all_circuits
+    return data_dictionary
 
 if __name__ == '__main__':
     prefix_path = ("D:/pycharmprojects/DD_mindquantum/benchmarks/")
     filelist = glob.glob(prefix_path + '*.qasm')
+
     for program in filelist:
-        run_all_experiments(program)
+        path, program_name = os.path.split(program)
+        new_path = 'D:/pycharmprojects/DD_mindquantum/result/'
+        new_program_path = os.path.join(new_path, program_name)
+        data_dictionary = run_all_experiments(program, new_program_path)
+
+        # df = pd.DataFrame(data_dictionary)
+        # filename = f"{new_program_path}_data_dictionary.xlsx"
+        # df.to_excel(filename, index=False)
+
 
