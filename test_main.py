@@ -1065,13 +1065,6 @@ def run_all_experiments(program, new_program_path):
         op_dicts = gather_all_gate_counts(circ)
         all_gate_counts.append(op_dicts)
 
-        # # Skeleton circuit for same DD combination - XYXY
-        # circ = analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits,
-        #                                                qubits_to_consider=list(el), mode='xyxy')
-        # all_circuits.append(circ)
-        # op_dicts = gather_all_gate_counts(circ)
-        # all_gate_counts.append(op_dicts)
-
         all_gate_counts_txt = pd.DataFrame(all_gate_counts)
         all_gate_counts_txt.to_csv(f"{new_program_path}_all_baseline_gate_counts.txt", index=False)
 
@@ -1079,11 +1072,6 @@ def run_all_experiments(program, new_program_path):
     for el in all_combinations:
         # Creating the circuit for particular DD combination -- XYXY
         analog_IDT = discrete_to_analog(IDT, gate_lengths)
-        # circ = analog_IDT_to_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits,
-        #                                       qubits_to_consider=list(el), mode='xyxy')
-        # all_circuits.append(circ)
-        # op_dicts = gather_all_gate_counts(circ)
-        # all_gate_counts.append(op_dicts)
 
         # Skeleton circuit for same DD combination - XYXY
         circ = analog_IDT_to_skeleton_circ_mindquantum(analog_IDT, gate_lengths, qubits_in_device, num_clbits,
