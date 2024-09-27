@@ -5,9 +5,10 @@ Contains the DDManager class responsible for applying DD sequences to circuits.
 import itertools
 import pandas as pd
 import numpy as np
+from sympy import sympify
 from mindquantum.core.circuit import Circuit
 from mindquantum.core.gates import (X, Y, RX, U3, Measure,
-                                    I, RZ, H)
+                                    I, RZ, H, PhaseDampingChannel, DepolarizingChannel)
 from mindquantum.algorithm.error_mitigation import query_single_qubit_clifford_elem
 from mindquantum.simulator import decompose_stabilizer
 pd.options.mode.chained_assignment = None  # default='warn'
@@ -18,7 +19,15 @@ class DDManager:
 
     Attributes:
         gate_lengths (dict): A dictionary containing the length of various quantum gates.
+        tab (list): A list to store the state of qubits considered for DD.
+        qubits_to_consider (list): A list of qubit indices to be considered for DD applications.
+        circ (Circuit): An instance of the Circuit class representing the main quantum circuit.
+        circ_skeleton (Circuit): An instance of the Circuit class representing
+        a skeletal version of the quantum circuit.
+        layer_set (int): The number of layers to be applied in the DD sequence.
+        ts (int): A timestamp or counter used in the DD process.
     """
+
     def __init__(self, gate_lengths, qubits_in_device):
         self.gate_lengths = gate_lengths
         self.tab = [0] * qubits_in_device
@@ -41,8 +50,13 @@ class DDManager:
             float: The numerical value after replacing 'π' with np.pi and evaluating the expression.
         """
         if 'π' in param:
-            param = param.replace('π', 'np.pi')
-            return eval(param, {"__builtins__": None}, {"np": np})
+            param = param.replace('π', 'pi')
+            try:
+                # Safely parse the expression using ast.literal_eval
+                # return eval(param, {"__builtins__": None}, {"np": np})
+                return float(sympify(param))
+            except Exception as e:
+                raise ValueError(f"Invalid expression: {param}") from e
 
         return float(param)
 
@@ -66,8 +80,6 @@ class DDManager:
             params = []
         return gate_name, params
 
-
-
     def dataframe_to_circ(self, analog_table, qubits_to_consider, mode='normal'):
         """
         Function to convert analog_table to MindQuantum Circuit
@@ -76,7 +88,7 @@ class DDManager:
             analog_table (DataFrame): Analog Instruction Table with time values.
             mode (str): Mode parameter to determine if dynamic decoupling
                         should be applied ('normal' or 'dynamic_decoupling').
-            qubits_to_consider:
+            qubits_to_consider (list): A list of qubit indices to be considered for DD applications.
 
         Returns:
             Circuit: MindQuantum Circuit.
@@ -99,7 +111,6 @@ class DDManager:
             self.ts = ts
             # Process each gate in the current timestep
             self.process_gates_in_timestep(analog_table, qubits_in_table, mode, skeleton_flag)
-
             # Add measurement operations
         self.finalize_measurements(analog_table, skeleton_flag)
 
@@ -138,10 +149,8 @@ class DDManager:
             self.ts = ts
             # Process each gate in the current timestep
             self.process_gates_in_timestep(analog_table, qubits_in_table, mode, skeleton_flag)
-
             # Add measurement operations
         self.finalize_measurements(analog_table, skeleton_flag)
-
         return self.circ + self.circ_skeleton, self.circ, self.circ_skeleton
 
     def process_gates_in_timestep(self, analog_table, qubits_in_table, mode, skeleton_flag):
@@ -161,6 +170,8 @@ class DDManager:
 
                 if gate_name == 'CX' and int(params[0]) == qubit_val:
                     self.handle_cx_gate(params, qubit_val, mode)
+                if gate_name == 'I':
+                    self.handle_i_gate(qubit_val, mode)
                 else:
                     if skeleton_flag:
                         self.handle_non_clifford_gate(gate_name, params, qubit_val)
@@ -184,28 +195,41 @@ class DDManager:
         time_diff = abs(qubit_exec_time - sec_qubit_exec_time)
 
         # Insert DD if necessary
-        if time_diff > 0 and mode != 'normal':
-            # dd_qubit = qubit_val if qubit_exec_time < sec_qubit_exec_time else sec_qubit
-            # self.apply_dynamic_decoupling(dd_qubit, mode, time_diff)
+        if qubit_exec_time < sec_qubit_exec_time:
+            dd_qubit = qubit_val
 
-            if qubit_exec_time < sec_qubit_exec_time:
-                dd_qubit = qubit_val
+            if time_diff > 0 and mode != 'normal':
                 self.apply_dynamic_decoupling(dd_qubit, mode, time_diff)
-                self.tab[sec_qubit] += self.gate_lengths['CX'][0]
-                self.tab[qubit_val] = self.tab[sec_qubit]
-            else:
-                dd_qubit = sec_qubit
-                self.apply_dynamic_decoupling(dd_qubit, mode, time_diff)
-                self.tab[qubit_val] += self.gate_lengths['CX'][0]
-                self.tab[sec_qubit] = self.tab[qubit_val]
+            self.tab[sec_qubit] += self.gate_lengths['CX'][0]
+            self.tab[qubit_val] = self.tab[sec_qubit]
         else:
-            # Update the time tabs for both qubits
-            time_max = max(self.tab[qubit_val], self.tab[sec_qubit])
-            time_max += self.gate_lengths['CX'][0]
-            self.tab[sec_qubit] = time_max
-            self.tab[qubit_val] = time_max
+            dd_qubit = sec_qubit
+
+            if time_diff > 0 and mode != 'normal':
+                self.apply_dynamic_decoupling(dd_qubit, mode, time_diff)
+            self.tab[qubit_val] += self.gate_lengths['CX'][0]
+            self.tab[sec_qubit] = self.tab[qubit_val]
+
         # Add the CX gate to the circuit
         self.circ += X.on(qubit_val, sec_qubit)
+
+    def handle_i_gate(self, qubit_val, mode):
+        """
+        Handle a CX gate by inserting DD if necessary and updating the circuit.
+
+        Args:
+            qubit_val (int): The current qubit.
+            mode (str): 'normal' for no DD, 'xyxy' for dynamic decoupling.
+        """
+        if mode != 'normal' and qubit_val in self.qubits_to_consider:
+            self.circ += DepolarizingChannel(0.002).on(qubit_val)
+        if mode != 'normal' and qubit_val not in self.qubits_to_consider:
+            self.circ += DepolarizingChannel(0.02).on(qubit_val)
+        # Insert DD if necessary
+
+        self.tab[qubit_val] += self.gate_lengths['I'][0]
+        # Add the CX gate to the circuit
+        self.circ += I.on(qubit_val)
 
     def apply_dynamic_decoupling(self, qubit_val, mode, time_diff):
         """
@@ -217,12 +241,22 @@ class DDManager:
             time_diff (float): The duration of idle time.
         """
         idle_time = time_diff
+        dd_seq_length = self.gate_lengths['X'][0] * 2
+        num_pulses = int(idle_time // dd_seq_length)
+        if qubit_val not in self.qubits_to_consider:
+            # self.circ += ThermalRelaxationChannel(0.20, 0.15,
+            #                                       idle_time * 20).on(qubit_val)
+            self.circ += PhaseDampingChannel(0.2).on(qubit_val)
         if mode == 'xx' and qubit_val in self.qubits_to_consider:
-            dd_seq_length = self.gate_lengths['X'][0] * 2
-            num_pulses = int(idle_time // dd_seq_length)
             for _ in range(num_pulses):
                 self.circ += X.on(qubit_val)
+                # self.circ += ThermalRelaxationChannel(0.20, 0.15,
+                #                         (idle_time - num_pulses * dd_seq_length)/2).on(qubit_val)
+                self.circ += PhaseDampingChannel(0.02).on(qubit_val)
                 self.circ += X.on(qubit_val)
+                # self.circ += ThermalRelaxationChannel(0.20, 0.15,
+                #                         (idle_time - num_pulses * dd_seq_length)/2).on(qubit_val)
+                self.circ += PhaseDampingChannel(0.02).on(qubit_val)
         elif mode =='xyxy' and qubit_val in self.qubits_to_consider:
             dd_seq_length = self.gate_lengths['X'][0] * 2 + self.gate_lengths['Y'][0] * 2
             num_pulses = int(idle_time // dd_seq_length)
@@ -269,10 +303,6 @@ class DDManager:
             tab_gate = self.gate_lengths.get(gate_name, [0])[0]
             self.tab[qubit_val] += tab_gate
 
-        # Update time tab for this qubit
-        # tab_gate = max(diff,self.gate_lengths.get(gate_name, [0])[0])
-        # tab_gate =  self.gate_lengths.get(gate_name, [0])[0]
-        # self.tab[qubit_val] += tab_gate
 
     def handle_non_clifford_gate(self, gate_name, params, qubit_val):
         """
@@ -341,7 +371,7 @@ class DDManager:
         for col in analog_table.columns:
             if 'Measure' in analog_table[col].values:
                 qubit_to_measure.append(int(col))
-        for qubit in sorted(qubit_to_measure):
+        for qubit in sorted(qubit_to_measure, reverse=True):
             if skeleton_flag:
                 self.circ_skeleton += Measure().on(qubit)
             else:
@@ -425,10 +455,11 @@ class DDManager:
 
         return np.sqrt(max_e_val)
 
-    def generate_combinations(self, qubit_list):
+    def generate_combinations(self, analog_frame):
         """
         Function to generate combinations
         """
+        qubit_list = [int(i) for i in analog_frame.columns]
         all_combinations = []
         rename_table = [(qubit_list[i], i) for i in range(len(qubit_list))]
 
