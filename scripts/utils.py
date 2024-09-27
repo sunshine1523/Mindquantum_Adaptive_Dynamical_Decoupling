@@ -15,7 +15,7 @@ from mindquantum.core.gates import U3, SWAP, X, Measure
 pd.options.mode.chained_assignment = None  # default='warn'
 
 
-class QuantumCircuitManager:
+class QCManager:
     """
     A class to manage quantum circuits, including loading, parsing, and processing QASM files.
 
@@ -37,14 +37,14 @@ class QuantumCircuitManager:
         total = circ.n_qubits
         return total
 
-    def read_qasm(self, filepath, verbo=1):
+    def read_qasm(self, filepath):
         """
         Function to read a QASM into a Quantum circuit object
         """
         circ = Circuit.from_openqasm(filepath)
         # circ.summary()
-        if verbo:
-            print('Number of Qubits in program:', circ.n_qubits)
+        # if verbo:
+        #     print('Number of Qubits in program:', circ.n_qubits)
         return circ
 
     def recursive_compile_noise_adaptive(self, quantum_circs):
@@ -185,7 +185,8 @@ class QuantumCircuitManager:
         if isinstance(df, dict):
             df = pd.DataFrame(df)
         # Remove rows with all zero values
-        df = df[(df.T != 0).any()]
+        # df = df[(df.T != 0).any()]
+        df = df.loc[(df != 0).any(axis=1)]
         # Iterate over columns and remove columns with only zero and 'barrier' values
         for ele in df.columns:
             if 0 in set(df[ele]) and 'barrier' in set(df[ele]) and len(set(df[ele])) == 2:
@@ -197,7 +198,8 @@ class QuantumCircuitManager:
         Function to get lengths of all instructions from the device properties.
 
         Returns:
-            tuple: Lengths of cx, x, h, id, rz, U3, and SWAP gates.
+        dict: A dictionary containing the gate names as keys and their respective
+              durations as values.
         """
         device_properties = {
             'gates': [
@@ -218,7 +220,11 @@ class QuantumCircuitManager:
         rz_lengths = self.get_gate_length(device_properties, 'RZ')
         u3_lengths = self.get_gate_length(device_properties, 'U3')
         y_lengths = self.get_gate_length(device_properties, 'Y')
-        return cx_lengths, x_lengths, h_lengths, id_lengths, rz_lengths, u3_lengths, y_lengths
+
+        gate_lengths = {'CX': cx_lengths, 'H': h_lengths, 'I': id_lengths,
+                    'RZ': rz_lengths, 'X': x_lengths,
+                    'U3': u3_lengths, 'Y': y_lengths}
+        return gate_lengths
 
     def get_gate_length(self, device_properties, gate_name):
         """
@@ -308,7 +314,7 @@ class QuantumCircuitManager:
         return op_counts
 
     def save_circuit_svg(self, circuit, filename):
-        """将量子线路保存为SVG格式"""
+        """Save the quantum circuit in SVG format"""
         circuit.svg().to_file(f"{self.result_path}_{filename}.svg")
 
     def circ_to_qasm(self, circuits, sequence_strings, name):
@@ -333,13 +339,13 @@ class QuantumCircuitManager:
     def circ_to_delay_qasm(self, circuits, sequence_strings, name):
         """
         Convert a list of MindQuantum circuits to OpenQASM format,
-        insert delay instructions after consecutive X gates,
+        insert delay instructions after DD(XX) gates,
         and save them as files.
 
         Args:
             circuits (list): A list of quantum circuit objects.
             sequence_strings (list): A list of strings used to uniquely name each QASM file.
-            name :
+            name : Saved file identification
         """
         i = 0
         path_without_extension, _ = os.path.splitext(self.result_path)
@@ -453,7 +459,6 @@ class QuantumCircuitManager:
 
         elif mode == 'dd':
             for circ in circuits:
-                circ_temp_1 = Circuit()
                 circ_temp_2 = Circuit()
                 circ_temp_1 = circ[1]
                 for qubit in range(circ_temp_1.n_qubits):
@@ -465,10 +470,8 @@ class QuantumCircuitManager:
                     if most_counts_result[i] == '1':
                         circ_temp_2 += X.on(i)
                 circ_temp_2 = circ_temp_2 + circ[2]
-                # for qubit in range(circ_temp_2.n_qubits):
-                #     circ_temp_2 += Measure().on(qubit)
                 sim_stab = Simulator('stabilizer', circ_temp_2.n_qubits)
-                # sim_stab.set_qs(final_state)  # 将第一部分的输出态作为初始态
+                # sim_stab.set_qs(final_state)
                 counts_ = sim_stab.sampling(circ_temp_2, shots=shots)
                 counts.append(counts_)
 
