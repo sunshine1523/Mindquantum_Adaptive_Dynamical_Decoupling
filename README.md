@@ -59,6 +59,8 @@ Mindquantum recurrence of the paper "ADAPRT, Reducing Error in Qubits by Adaptiv
 #### 存在疑问
 
 ### 日期 9.1-9.24
+
+#### 本月工作汇总
 1. 用类重新做了封装，切分为多个文件；
 2. 修改输出的openqasm，增加delay命令；
 3. 修改插入DD位置的命令，主要为删除没有CX执行的比特的DD；
