@@ -6,105 +6,88 @@ import os
 import glob
 import pandas as pd
 from mindquantum.algorithm.compiler import DAGCircuit
-from scripts import QuantumCircuitManager
+from scripts import QCManager
 from scripts import DDManager
 pd.options.mode.chained_assignment = None  # default='warn'
 
-def run_all_experiments(program, new_program_path):
+
+def initialize_params(circ_prep):
     """
-    Execute all experiments on the given program and save results.
+    Initialize parameters like qubits, shots, and repeats.
 
-    Args:
-        program: The program or circuit to be executed in the experiments.
-        new_program_path: The file path where the results of the program will be saved.
-
+     Args:
+        circ_prep (QCManager): An instance of the QuantumCircuitManager
+                                           class to manage quantum circuit operations.
     Returns:
-        dict: A dictionary containing data from all experiments.
+        program_qubits (int): The number of qubits in the quantum circuit.
+        total_shots (int): The total number of shots (experiments) to be executed.
     """
-    # Gather program name for metadata
-    program_str = program[program.find('evaluation') + 11: program.find('.qasm')]
-    print('Program ', program_str)
-    # Params
-    shots = 8192
+    shots = 2192
     repeats = 2
-    circ_prep = QuantumCircuitManager(program, new_program_path)
-    # Total qubit capacity of backend
     program_qubits = circ_prep.num_qubits_from_qasm()
     if program_qubits > 8:
         repeats = 4
-    # Compile
-    qc_out = circ_prep.recursive_compile_noise_adaptive([circ_prep.read_qasm(program)])
-    qc_out = qc_out[0]
-    # Circuit depth
-    circuit_depth = DAGCircuit(qc_out).depth()
-    # Convert the circuit to a DAG, and create and populate the instruction table
-    # Converting circuit to dag
+    total_shots = int(repeats * shots)
+    return program_qubits, total_shots
+
+def compile_circuit(circ_prep, program):
+    """
+    Compile the QASM circuit and analyze its depth and structure.
+
+    Args:
+        circ_prep (QuantumCircuitManager): An instance of the QuantumCircuitManager class used
+                                           for managing quantum circuit compilation.
+        program (str): The QASM representation of the quantum circuit.
+
+    Returns:
+        dag (DAGCircuit): A DAG representation of the compiled quantum circuit.
+        circuit_depth (int): The depth of the compiled circuit, representing the
+                             longest path through the DAG.
+    """
+    qc_out = circ_prep.recursive_compile_noise_adaptive([circ_prep.read_qasm(program)])[0]
     dag = DAGCircuit(qc_out)
-    print(dag.topological_sort())
-    # Get the qubit indices from the DAG
-    qubit_set = list(range(program_qubits))
-    # Create a skeletal instruction table
-    empty_frame = circ_prep.create_instruction_table(qubit_set, circuit_depth+10)
+    circuit_depth = dag.depth()
+    return dag, circuit_depth
+
+def generate_gate_lengths_and_frames(circ_prep, dag, circuit_depth, new_program_path):
+    """
+    Generate gate lengths and convert discrete frames to analog frames.
+
+    Args:
+        circ_prep (QuantumCircuitManager): Instance used for managing circuit operations.
+        dag (DAGCircuit): DAG representation of the quantum circuit.
+        circuit_depth (int): Depth of the compiled circuit.
+        new_program_path (str): Path to save the analog frame CSV.
+
+    Returns:
+        gate_lengths (dict): Dictionary of gate types and their lengths.
+        analog_frame (DataFrame): Analog frame created from the discrete frame.
+    """
+    qubit_set = list(range(circ_prep.num_qubits_from_qasm()))
+    empty_frame = circ_prep.create_instruction_table(qubit_set, circuit_depth + 10)
     p_frame = circ_prep.populate_instruction_table(qubit_set, dag, empty_frame)
-    # print(IDT_Frame_p)
-    # Apply zero filter to the created qubit evolution timestamp table
+
     discrete_frame = circ_prep.zero_filter(p_frame)
-    # Determine the gate lengths and capture them in a dictionary
-    # Dictionary containing the execution time of the gates
-    cx_lengths, x_lengths, h_lengths, id_lengths, rz_lengths, u3_lengths, y_lengths \
-        = circ_prep.get_all_instruction_lengths()
-    gate_lengths = {'CX': cx_lengths, 'H': h_lengths, 'I': id_lengths,
-                    'RZ': rz_lengths, 'X': x_lengths,
-                    'U3': u3_lengths, 'Y': y_lengths}
-    # IDT.to_csv('IDT_Frame.csv', index=False)
-    # print(IDT)
-    # Analog Instruction dependency table, convert a discrete IDT to an analog IDT
+
+    gate_lengths = circ_prep.get_all_instruction_lengths()
+
     analog_frame = circ_prep.discrete_to_analog(discrete_frame, gate_lengths)
     frame_name = f"{new_program_path}_analog_IDT_Frame.csv"
     analog_frame.to_csv(frame_name, index=False)
-    total_shots = int(repeats * shots)
-    dd_manager = DDManager(gate_lengths, program_qubits)
-    # Find all possible DD combinations
-    # all combinations is a list of all possible combinations of qubits
-    qb = [int(i) for i in analog_frame.columns]
-    all_combinations, sequence_strings, _ = dd_manager.generate_combinations(qb)
-    # Removing the first combination (DD on none) since it has already been added
-    # all_combinations = all_combinations[1:]
-    baseline_circ = dd_manager.dataframe_to_circ(analog_frame,
-                                                 qubits_to_consider=qubit_set,mode='normal')
-    baseline_counts = circ_prep.execute_on_ideal_machine([baseline_circ],
-                                                         total_shots, mode='normal')
-    # Generating all DD sequences for circuit
-    print('Generating all DD sequences for baseline circuit')
-    all_circuits = dd_for_baseline_circ(all_combinations, dd_manager,
-                                        analog_frame, circ_prep)
-    circ_prep.save_circuit_svg(all_circuits[0], 'baseline')
-    circ_prep.save_circuit_svg(all_circuits[-1], 'baseline_all')
-    print('Generating all DD sequences for skeleton circuit')
-    all_skeleton_circuits = dd_for_skeleton_circ(all_combinations, dd_manager,
-                                                 analog_frame, circ_prep)
-    circ_prep.save_circuit_svg(all_skeleton_circuits[0][0], 'skeleton')
-
-    # Circuit conversion qasm for particular DD combination
-    circ_prep.circ_to_qasm(all_circuits, sequence_strings, "baseline")
-    circ_prep.circ_to_delay_qasm(all_circuits, sequence_strings, "baseline")
-    circ_prep.circ_to_qasm(all_skeleton_circuits, sequence_strings, "skeleton")
-    circ_prep.circ_to_delay_qasm(all_skeleton_circuits, sequence_strings, "skeleton")
-
-    print('Real Machine Simulation Step for baseline circ')
-    sim_baseline_circ(circ_prep, total_shots, all_circuits, baseline_counts)
-    print('Real Machine Simulation Step for skeleton circ')
-    sim_skeleton_circ(circ_prep, total_shots, all_skeleton_circuits, baseline_counts)
-    print(f'DD successfully saved to {new_program_path}')
+    return gate_lengths, analog_frame
 
 def sim_baseline_circ(circ_prep, total_shots, all_circuits, baseline_counts):
     """
+    Simulate the baseline circuit and calculate fidelity.
 
-    :param circ_prep:
-    :param total_shots:
-    :param all_circuits:
-    :param baseline_counts:
-    :return:
+    Args:
+        circ_prep (QuantumCircuitManager): Instance used for managing circuit operations.
+        total_shots (int): Total number of shots for the simulation.
+        all_circuits (list): List of circuits to be executed.
+        baseline_counts (list): Baseline counts for fidelity comparison.
+
+    Returns:
+        None: Saves the counts and fidelity data to files.
     """
     all_el_fidelity = []
     counts_vector = circ_prep.execute_on_ideal_machine(
@@ -119,16 +102,20 @@ def sim_baseline_circ(circ_prep, total_shots, all_circuits, baseline_counts):
     all_el_fidelity_txt = pd.DataFrame(all_el_fidelity)
     all_el_fidelity_txt.to_csv(f'{circ_prep.result_path}_all_el_fidelity.txt', index=False)
 
-
 def sim_skeleton_circ(circ_prep, total_shots, all_skeleton_circuits, baseline_counts):
     """
+    Simulate the skeleton circuit and calculate fidelity.
 
-    :param circ_prep:
-    :param total_shots:
-    :param all_skeleton_circuits:
-    :param baseline_counts:
-    :return:
+    Args:
+        circ_prep (QuantumCircuitManager): Instance used for managing circuit operations.
+        total_shots (int): Total number of shots for the simulation.
+        all_skeleton_circuits (list): List of circuits to be executed.
+        baseline_counts (list): Baseline counts for fidelity comparison.
+
+    Returns:
+        None: Saves the counts and fidelity data to files.
     """
+
     all_skeleton_el_fidelity = []
     counts_vector_skeleton = circ_prep.execute_on_ideal_machine(
         all_skeleton_circuits, shots=total_shots, mode='dd')
@@ -146,17 +133,21 @@ def sim_skeleton_circ(circ_prep, total_shots, all_skeleton_circuits, baseline_co
 
 def dd_for_baseline_circ(all_combinations, dd_manager, analog_table, circ_prep):
     """
-    :param all_combinations:
-    :param dd_manager:
-    :param analog_table:
-    :param circ_prep:
-    :return:
+    Generate DD sequences for the baseline circuit.
+
+    Args:
+        all_combinations (list): List of all possible qubit combinations for DD.
+        dd_manager (DDManager): Manager responsible for handling DD operations.
+        analog_table (pd.DataFrame): Analog instruction table for the circuit.
+        circ_prep (QuantumCircuitManager): Instance used for managing circuit operations.
+
+    Returns:
+        list: List of circuits generated with DD sequences applied.
     """
     all_circuits = []
     all_gate_counts = []
     for el in all_combinations:
-        # Creating the circuit for particular DD combination -- XYXY
-        # analog_table = circ_prep.discrete_to_analog(discrete_frame, gate_lengths)
+        # Creating the circuit for particular DD combination -- XX
         baseline_circ = dd_manager.dataframe_to_circ(analog_table,
                                               qubits_to_consider=list(el), mode='xx')
         all_circuits.append(baseline_circ)
@@ -167,17 +158,21 @@ def dd_for_baseline_circ(all_combinations, dd_manager, analog_table, circ_prep):
 
 def dd_for_skeleton_circ(all_combinations, dd_manager, analog_table, circ_prep):
     """
-    :param all_combinations:
-    :param dd_manager:
-    :param analog_table:
-    :param circ_prep:
-    :return:
+    Generate DD sequences for the skeleton circuit.
+
+    Args:
+        all_combinations (list): List of all possible qubit combinations for DD.
+        dd_manager (DDManager): Manager responsible for handling DD operations.
+        analog_table (pd.DataFrame): Analog instruction table for the circuit.
+        circ_prep (QuantumCircuitManager): Instance used for managing circuit operations.
+
+    Returns:
+        list: List of circuits generated with DD sequences applied.
     """
     all_circuits = []
     all_skeleton_gate_counts = []
     for el in all_combinations:
-        # Creating the circuit for particular DD combination -- XYXY
-        # analog_table = circ_prep.discrete_to_analog(discrete_frame, gate_lengths)
+        # Creating the circuit for particular DD combination -- XX
         circ = dd_manager.dataframe_to_skeleton_circ(analog_table,
                                                          qubits_to_consider=list(el), mode='xx')
         all_circuits.append(circ)
@@ -185,6 +180,71 @@ def dd_for_skeleton_circ(all_combinations, dd_manager, analog_table, circ_prep):
         all_skeleton_gate_counts.append(op_dicts)
 
     return all_circuits
+
+def generate_baseline_circuit(circ_prep, dd_manager, analog_frame, program_qubits, total_shots):
+    """
+    Generate the baseline circuit and execute it on an ideal machine.
+
+    Args:
+        circ_prep (QuantumCircuitManager): Manager handling circuit operations.
+        dd_manager (DDManager): Manager responsible for handling DD operations.
+        analog_frame (pd.DataFrame): Analog instruction table for the circuit.
+        program_qubits (int): Number of qubits in the program.
+        total_shots (int): Total number of shots for the experiment.
+
+    Returns:
+        list: Measurement counts from executing the baseline circuit on the ideal machine.
+    """
+    baseline_circ = dd_manager.dataframe_to_circ(analog_frame,
+                                qubits_to_consider=list(range(program_qubits)), mode='normal')
+    baseline_counts = circ_prep.execute_on_ideal_machine([baseline_circ],
+                                        total_shots, mode='normal')
+    return baseline_counts
+
+def run_all_experiments(program, new_program_path):
+    """
+    Execute all experiments on the given program and save results.
+
+    Args:
+        program: The program or circuit to be executed in the experiments.
+        new_program_path: The file path where the results of the program will be saved.
+    Returns:
+        dict: A dictionary containing data from all experiments.
+    """
+    circ_prep = QCManager(program, new_program_path)
+    program_qubits, total_shots = initialize_params(circ_prep)
+    dag, circuit_depth = compile_circuit(circ_prep, program)
+    gate_lengths, analog_frame = generate_gate_lengths_and_frames(circ_prep,
+                                        dag, circuit_depth, new_program_path)
+    dd_manager = DDManager(gate_lengths, program_qubits)
+    # Find all possible DD combinations
+    # all combinations is a list of all possible combinations of qubits
+    all_combinations, _, _ = dd_manager.generate_combinations(analog_frame)
+    # Generate baseline circuit and counts
+    baseline_counts = generate_baseline_circuit(circ_prep, dd_manager, analog_frame, program_qubits,
+                                                               total_shots)
+    # Generating all DD sequences for circuit
+    print('Generating all DD sequences for baseline circuit')
+    all_circuits = dd_for_baseline_circ(all_combinations, dd_manager,
+                                        analog_frame, circ_prep)
+    circ_prep.save_circuit_svg(all_circuits[0], 'baseline')
+    circ_prep.save_circuit_svg(all_circuits[-1], 'baseline_all')
+    print('Generating all DD sequences for skeleton circuit')
+    all_skeleton_circuits = dd_for_skeleton_circ(all_combinations, dd_manager,
+                                                 analog_frame, circ_prep)
+    circ_prep.save_circuit_svg(all_skeleton_circuits[0][0], 'skeleton')
+
+    # Circuit conversion qasm for particular DD combination
+    # circ_prep.circ_to_qasm(all_circuits, sequence_strings, "baseline")
+    # circ_prep.circ_to_delay_qasm(all_circuits, sequence_strings, "baseline")
+    # circ_prep.circ_to_qasm(all_skeleton_circuits, sequence_strings, "skeleton")
+    # circ_prep.circ_to_delay_qasm(all_skeleton_circuits, sequence_strings, "skeleton")
+
+    print('Real Machine Simulation Step for baseline circ')
+    sim_baseline_circ(circ_prep, total_shots, all_circuits, baseline_counts)
+    print('Real Machine Simulation Step for skeleton circ')
+    sim_skeleton_circ(circ_prep, total_shots, all_skeleton_circuits, baseline_counts)
+    print(f'DD successfully saved to {new_program_path}')
 
 if __name__ == '__main__':
     PREFIX_PATH = "benchmarks/"
@@ -195,7 +255,3 @@ if __name__ == '__main__':
         path, program_name = os.path.split(program_)
         each_program_path = os.path.join(NEW_PATH, program_name)
         run_all_experiments(program_, each_program_path)
-        # save data_dictionary
-        program_name_without_ext = os.path.splitext(program_name)[0]
-        pkl_file_name = f"{program_name_without_ext}_dictionary.pkl"
-        pkl_file_path = os.path.join(NEW_PATH, pkl_file_name)
