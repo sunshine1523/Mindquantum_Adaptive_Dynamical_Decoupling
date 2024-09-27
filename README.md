@@ -58,3 +58,11 @@ Mindquantum recurrence of the paper "ADAPRT, Reducing Error in Qubits by Adaptiv
 
 #### 存在疑问
 
+### 日期 9.1-9.24
+1. 用类重新做了封装，切分为多个文件；
+2. 修改输出的openqasm，增加delay命令；
+3. 修改插入DD位置的命令，主要为删除没有CX执行的比特的DD；
+4. 修改线路重排命令，防止出现两个CX重复执行的情况发生；
+5. 修改插入的噪声函数，参数关联时间并优化位置，争取仿真能出现DD效果；
+6. 安装Pylint插件，根据语法要求clean code，已全部通过。
+
